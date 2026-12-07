@@ -602,6 +602,6 @@
 
   return {
     init: init,
-    VERSION: '1.3.0'
+    VERSION: '1.27.12'
   };
 }));
