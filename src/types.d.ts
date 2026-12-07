@@ -63,8 +63,8 @@ export interface LoginOptions {
   returnTo?: string;
   /**
    * Return here instead of `ServiceLogin.callbackUrl`. Must exactly match one of
-   * the ServiceLogin's `allowedCallbackUrls`. Turns on PKCE and `state`, which
-   * need `crypto.subtle` (a secure context: https, or http://localhost).
+   * the ServiceLogin's `allowedCallbackUrls`. Adds a `state` to the PKCE that
+   * every login uses.
    */
   redirectUri?: string;
 }
@@ -92,15 +92,17 @@ export interface ServiceLoginClient {
   readonly acmaBaseUrl: string;
 
   /**
-   * Navigate the browser to the provider sign-in entry URL. Resolves once the
-   * navigation is issued; rejects with `code: 'PKCE_UNSUPPORTED'` when
-   * `redirectUri` is given outside a secure context.
+   * Navigate the browser to the provider sign-in entry URL, with a PKCE (S256)
+   * challenge. Resolves once the navigation is issued; rejects with
+   * `code: 'PKCE_UNSUPPORTED'` outside a secure context (https, or http://localhost).
    */
   login(options?: LoginOptions): Promise<void>;
   /**
-   * Run on the callback page: exchange `?exchangeToken=` for tokens. After a
-   * `redirectUri` login it also rejects with `code: 'STATE_MISMATCH'`, or with
-   * `code: 'LOGIN_FAILED'` carrying Weegloo's `error` and `contact`.
+   * Run on the callback page: exchange `?exchangeToken=` for tokens, sending the
+   * PKCE `codeVerifier`. Rejects with `code: 'STATE_MISMATCH'`, without calling
+   * the server, when this browser did not start the sign-in (or, after a
+   * `redirectUri` login, when `state` differs), and after a `redirectUri` login
+   * with `code: 'LOGIN_FAILED'` carrying Weegloo's `error` and `contact`.
    */
   handleCallback(options?: HandleCallbackOptions): Promise<ServiceLoginTokens>;
   /** Force a token refresh. */

@@ -210,7 +210,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // PKCE (RFC 7636, S256) - used only when login() is given a redirectUri
+  // PKCE (RFC 7636, S256) - binds every login's callback to this browser
   // ---------------------------------------------------------------------------
 
   var PKCE_VERIFIER_BYTES = 32; // 43 base64url chars - the RFC 7636 minimum length
@@ -290,7 +290,8 @@
       notify(reason || 'clear', null);
     }
 
-    // The PKCE verifier + state of a redirectUri login, kept until its callback.
+    // The PKCE verifier of the login this browser started (plus its state when
+    // it returns to a redirectUri), kept until its callback.
     var pendingKey = storageKey + ':pkce';
 
     function writePendingAuthorization(pending) {
@@ -305,27 +306,26 @@
       try { return JSON.parse(raw); } catch (_e) { return null; }
     }
 
-    function removePendingAuthorization() {
-      try { storage.removeItem(pendingKey); } catch (_e) { /* noop */ }
-    }
-
-    // Stores a fresh verifier + state and resolves the login-entry query string.
+    // Stores a fresh verifier (plus a state when returning to a redirectUri) and
+    // resolves the login-entry query string.
     function startAuthorization(redirectUri) {
       if (!isPkceSupported()) {
-        var err = /** @type {any} */ (new Error('WeeglooServiceLogin.login: "redirectUri" needs crypto.subtle, which browsers expose only in a secure context (https, or http://localhost).'));
+        var err = /** @type {any} */ (new Error('WeeglooServiceLogin.login: sign-in needs crypto.subtle, which browsers expose only in a secure context (https, or http://localhost).'));
         err.code = 'PKCE_UNSUPPORTED';
         return Promise.reject(err);
       }
       var codeVerifier = randomBase64Url(PKCE_VERIFIER_BYTES);
-      var state = randomBase64Url(STATE_BYTES);
+      var state = redirectUri ? randomBase64Url(STATE_BYTES) : null;
       return s256(codeVerifier).then(function (codeChallenge) {
-        writePendingAuthorization({ state: state, codeVerifier: codeVerifier });
-        return new URLSearchParams({
-          redirect_uri: redirectUri,
-          code_challenge: codeChallenge,
-          code_challenge_method: 'S256',
-          state: state
-        }).toString();
+        var query = new URLSearchParams();
+        if (redirectUri) query.set('redirect_uri', redirectUri);
+        query.set('code_challenge', codeChallenge);
+        query.set('code_challenge_method', 'S256');
+        if (state) query.set('state', state);
+        writePendingAuthorization(state
+          ? { state: state, codeVerifier: codeVerifier }
+          : { codeVerifier: codeVerifier });
+        return query.toString();
       });
     }
 
@@ -354,15 +354,9 @@
       if (loginOptions && loginOptions.returnTo) {
         try { storage.setItem(storageKey + ':returnTo', String(loginOptions.returnTo)); } catch (_e) { /* noop */ }
       }
+      // Without a redirectUri Weegloo returns to ServiceLogin.callbackUrl.
       var redirectUri = loginOptions && loginOptions.redirectUri;
-      if (!redirectUri) {
-        // Weegloo returns to ServiceLogin.callbackUrl. Drop a record left by an
-        // abandoned redirectUri login, or handleCallback() would expect its state.
-        removePendingAuthorization();
-        window.location.assign(url);
-        return Promise.resolve();
-      }
-      return startAuthorization(String(redirectUri)).then(function (query) {
+      return startAuthorization(redirectUri ? String(redirectUri) : null).then(function (query) {
         window.location.assign(url + '?' + query);
       });
     }
@@ -392,18 +386,34 @@
         return Promise.reject(e);
       }
       var exchangeToken = cbOptions.exchangeToken || params.get('exchangeToken');
-      // Present only when this browser started the login with a redirectUri.
+      // The login this browser started; it carries a state only when it
+      // returned to a redirectUri.
       var pending = consumePendingAuthorization();
+      var returnedToRedirectUri = !!(pending && pending.state);
 
       // SECURITY: strip exchangeToken from the address bar BEFORE making the
       // network call. The token must NOT linger in window.location / history /
       // outgoing Referer headers regardless of whether the exchange call
       // succeeds, fails, hangs, or the user reloads mid-flight.
       if (cbOptions.cleanUrl !== false) {
-        stripParamsFromAddressBar(pending ? REDIRECT_URI_CALLBACK_PARAMS : ['exchangeToken']);
+        stripParamsFromAddressBar(returnedToRedirectUri ? REDIRECT_URI_CALLBACK_PARAMS : ['exchangeToken']);
       }
 
-      if (pending) {
+      // Not a callback at all (e.g. called on every page load): same error as earlier versions.
+      if (!exchangeToken && !params.get('error')) {
+        return Promise.reject(new Error('WeeglooServiceLogin.handleCallback: "exchangeToken" not found in URL.'));
+      }
+
+      // SECURITY: exchange only the callback of a login this browser started.
+      // A link carrying someone else's exchangeToken would otherwise sign the
+      // member in as that someone.
+      if (!pending || typeof pending.codeVerifier !== 'string') {
+        var unsolicited = /** @type {any} */ (new Error('WeeglooServiceLogin.handleCallback: this browser did not start the sign-in this callback belongs to.'));
+        unsolicited.code = 'STATE_MISMATCH';
+        return Promise.reject(unsolicited);
+      }
+
+      if (returnedToRedirectUri) {
         if (params.get('state') !== pending.state) {
           var stateErr = /** @type {any} */ (new Error('WeeglooServiceLogin.handleCallback: "state" does not match the login this browser started.'));
           stateErr.code = 'STATE_MISMATCH';
@@ -423,7 +433,7 @@
         return Promise.reject(new Error('WeeglooServiceLogin.handleCallback: "exchangeToken" not found in URL.'));
       }
 
-      return exchangeFor(exchangeToken, pending && pending.codeVerifier).then(function (tokens) {
+      return exchangeFor(exchangeToken, pending.codeVerifier).then(function (tokens) {
         setTokens(tokens, 'login');
         return tokens;
       });

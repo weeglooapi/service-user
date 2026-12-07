@@ -8,6 +8,7 @@ Browser SDK for **Weegloo ServiceLogin**, the per-Space member sign-in of [Weegl
 - Stores tokens in `sessionStorage` (or `localStorage`, or a custom adapter).
 - Auto-refreshes the `accessToken` before it expires.
 - Removes `exchangeToken` from the address bar **before** the network call (success, failure, or reload — never leaks).
+- Binds every sign-in to the tab that started it (PKCE, S256): a callback this tab did not start is refused, so a link carrying someone else's `exchangeToken` cannot sign your visitor in as them.
 - Auto-injects `Authorization: Bearer …` for ACMA / ACDA calls.
 
 **If you know Firebase Auth:** this is the equivalent piece. Weegloo's `ServiceLogin` ≈ Firebase Auth, and the signed-in user then reads and writes their own rows through Weegloo's ACMA / ACDA APIs ≈ Firestore. The difference worth knowing up front: access control is a role with filters (`createdBy: ":self"` means "only rows this user created") rather than a rules language.
@@ -85,7 +86,7 @@ Each provider needs its own OAuth client registered in that provider's console, 
 
 ## Complete example
 
-Copy this into an `index.html`, fill in two values, and serve it over `http://` (OAuth callbacks don't work from `file://`).
+Copy this into an `index.html`, fill in two values, and serve it over `https://` or from `http://localhost` (OAuth callbacks don't work from `file://`, and sign-in needs a secure context — see *Security notes*).
 
 ```html
 <button id="login">Sign in</button>
@@ -175,8 +176,8 @@ Calling `init()` multiple times with the same `spaceId | authBaseUrl` pair retur
 
 | Method | Returns | Description |
 |---|---|---|
-| `login(opts?)` | `Promise<void>` | Redirects the browser to the OAuth login page. Options: `provider`, `returnTo`, and `redirectUri` (see *Returning to more than one URL*). |
-| `handleCallback(opts?)` | `Promise<tokens>` | Call on the callback page. **First** strips `exchangeToken` from the address bar, **then** exchanges it for tokens and stores them. After a `redirectUri` login it also checks `state` and sends the PKCE `codeVerifier`. |
+| `login(opts?)` | `Promise<void>` | Redirects the browser to the OAuth login page with a one-time PKCE challenge. Options: `provider`, `returnTo`, and `redirectUri` (see *Returning to more than one URL*). |
+| `handleCallback(opts?)` | `Promise<tokens>` | Call on the callback page. **First** strips `exchangeToken` from the address bar, **then** exchanges it — with the PKCE `codeVerifier` of the sign-in this tab started — and stores the tokens. A callback this tab did not start is rejected without calling the server. After a `redirectUri` login it also checks `state`. |
 | `isLoggedIn()` | `boolean` | `true` if `accessToken` is unexpired *or* a valid `refreshToken` exists. |
 | `getAccessToken()` | `Promise<string \| null>` | Returns the access token, auto-refreshing if necessary. `null` if not logged in or refresh failed. |
 | `getTokens()` | `tokens \| null` | Returns the stored token bundle. |
@@ -185,11 +186,24 @@ Calling `init()` multiple times with the same `spaceId | authBaseUrl` pair retur
 | `fetch(input, init?)` | `Promise<Response>` | A `fetch` wrapper that injects `Authorization: Bearer <accessToken>` and avoids forcing `Accept: application/json` (Weegloo serves a vendor media type). Throws when there is no session — guard with `isLoggedIn()`. |
 | `onChange(cb)` | `() => void` | Subscribe to lifecycle events: `'login' \| 'refresh' \| 'logout' \| 'set' \| 'clear' \| 'refresh-failed'`. Returns an unsubscribe function. |
 
+### Errors
+
+Rejections the SDK names carry an `e.code`:
+
+| `e.code` | From | When |
+|---|---|---|
+| `PKCE_UNSUPPORTED` | `login()` | The page is not a secure context, so there is no `crypto.subtle` (plain `http` other than `localhost` / `127.0.0.1`). The browser stays on the page. |
+| `STATE_MISMATCH` | `handleCallback()` | The callback does not belong to a sign-in this tab started — a link someone sent, a callback used twice, one that landed on another origin (or, with the default `sessionStorage`, in another tab), storage that did not survive the round trip — or, after a `redirectUri` login, its `state` differs. Nothing is sent to the server. |
+| `LOGIN_FAILED` | `handleCallback()` | After a `redirectUri` login, Weegloo refused the sign-in — see *Returning to more than one URL*. |
+| `NOT_LOGGED_IN` | `fetch()` | There is no session. |
+
 ---
 
 ## Security notes
 
 - **`exchangeToken` is removed from the URL before any network request.** Even if the token-exchange call fails, hangs, or the user reloads mid-flight, the token never lingers in `window.location`, the session-history stack, or outgoing `Referer` headers.
+- **Every sign-in is bound to the tab that started it.** `login()` keeps a one-time PKCE `code_verifier` under `<storageKey>:pkce` and sends only its S256 challenge; `handleCallback()` exchanges a callback only with that verifier, then discards it. A callback this tab did not start — someone else's `exchangeToken` in a link (login CSRF), a callback used twice — is rejected with `STATE_MISMATCH` before any network call, and Weegloo refuses to exchange a token that was not issued for that verifier.
+- **Sign-in needs a secure context and storage that survives the round trip.** PKCE uses `crypto.subtle`, which browsers expose on `https` and on `http://localhost` / `http://127.0.0.1` — not on other plain-`http` hosts such as a LAN IP; there `login()` rejects with `PKCE_UNSUPPORTED`. The callback must return to the same origin and, with the default `sessionStorage`, to the tab that called `login()` (the normal redirect flow does). If the browser blocks storage, the SDK falls back to memory, the verifier is lost when the page navigates away, and the callback is rejected with `STATE_MISMATCH`.
 - The default `sessionStorage` discards tokens when the tab closes. Use `storage: 'local'` only when persistent sign-in is a deliberate UX choice.
 - The Bearer Token authorizes **ACMA** and **ACDA** only. Do not send it to CMA, CDA, or Upload — the server will reject it.
 - The library never sets `Accept: application/json` on outgoing requests, because Weegloo APIs negotiate the vendor media type `application/vnd.com.weegloo.v1+json`.
@@ -277,20 +291,29 @@ document.querySelector('#login').onclick = () =>
 })();
 ```
 
-With `redirectUri` the SDK runs PKCE (S256) and `state` for you: `login()` stores a one-time verifier under `<storageKey>:pkce`, and `handleCallback()` checks the returned `state` and sends the verifier with the exchange. Without `redirectUri`, nothing changes — Weegloo returns to `callbackUrl` exactly as before.
+With `redirectUri` the SDK also sends a one-time `state` next to the PKCE challenge every login carries (see *Security notes*), and `handleCallback()` checks it before the exchange. Without `redirectUri`, Weegloo returns to `callbackUrl`.
 
 - **Only registered URLs — `callbackUrl` does not count.** When `redirectUri` is given, Weegloo checks it against `allowedCallbackUrls` **alone**. A `redirectUri` equal to `callbackUrl` is still refused unless that URL is also in `allowedCallbackUrls`, and with an **empty** `allowedCallbackUrls` every `redirectUri` is refused. Pass `redirectUri` only for a URL you have registered; to return to `callbackUrl`, call `login()` without it.
 - **Match exactly.** `redirectUri` must equal a registered `url` character for character — `http://localhost:8080/callback/` (trailing slash), `http://127.0.0.1:8080/callback`, or another port are all different URLs. An unregistered value fails at the login entry with `WGL400075` (some deployments answer an unregistered value with a bare HTTP `500` instead).
 - **An unregistered `redirectUri` cannot be caught in code.** `login()` resolves as soon as it has issued the navigation, so the refusal happens on the Weegloo login-entry page, after the browser has left your app — no `.catch()` or `handleCallback()` sees it, and Weegloo cannot send the browser back to a URL it has not registered. The browser simply stops on an error page. The browser also cannot read `allowedCallbackUrls`, so decide in your own config which environments pass `redirectUri`, and keep that list in step with the ServiceLogin.
-- **Secure context only.** PKCE needs `crypto.subtle`, which browsers expose on `https` and on `http://localhost` / `http://127.0.0.1` — not on other plain-`http` hosts such as a LAN IP. There, `login()` rejects with `code: 'PKCE_UNSUPPORTED'`.
-- **Same tab.** With the default `sessionStorage`, the callback must land in the tab that called `login()` (the normal redirect flow does).
 
 On failure Weegloo returns to the `redirectUri` instead of its own notice page, and `handleCallback()` rejects:
 
 | `e.code` | When | Extra fields |
 |---|---|---|
 | `LOGIN_FAILED` | Weegloo refused the sign-in | `e.error`: `signup_limit_exceeded` · `approval_required` · `email_conflict` · `email_required` · `server_error`; `e.contact`: the ServiceLogin's contact email |
-| `STATE_MISMATCH` | The callback does not belong to the login this browser started | — |
+| `STATE_MISMATCH` | The callback's `state` differs from the login this tab started, or this tab started none | — |
+
+---
+
+## Upgrading from an earlier version
+
+1.27.12 binds every sign-in to the tab that started it. The API is the same; what changes is where a sign-in works:
+
+- **Every login needs a secure context** — earlier versions needed one only with `redirectUri`. On plain `http` other than `localhost` / `127.0.0.1`, `login()` now rejects with `PKCE_UNSUPPORTED`; serve the page over `https`.
+- **The callback must come back to the tab that called `login()`**, on the same origin, with browser storage available. Anything else — including a link someone sent with their own `exchangeToken` — now rejects with `STATE_MISMATCH` instead of signing the visitor in as that someone. `STATE_MISMATCH` can therefore come from a `callbackUrl` login too, not only a `redirectUri` one.
+
+Weegloo still exchanges sign-ins started by earlier versions, so pages left on them keep working — but they stay open to the login CSRF that 1.27.12 closes. Upgrade every page that signs members in, and upgrade the page that calls `login()` together with the one that calls `handleCallback()`: a sign-in started on one version and finished on the other can fail with `STATE_MISMATCH`.
 
 ---
 
@@ -301,7 +324,8 @@ The SDK encapsulates all of this; read it only if you are debugging or porting t
 1. Navigate the browser to:
    `GET https://auth.weegloo.com/v1/spaces/{spaceId}/login/oauth2/{provider}`
    The user signs in through the provider.
-   To return somewhere other than `callbackUrl`, append `redirect_uri` (one of `allowedCallbackUrls`), `code_challenge` (BASE64URL, no padding, of SHA-256 over the `code_verifier`), `code_challenge_method=S256`, and an optional `state`.
+   To bind the callback to the browser that started the sign-in, append `code_challenge` (BASE64URL, no padding, of SHA-256 over a fresh random `code_verifier`) and `code_challenge_method=S256` — the SDK always does. Without them, whoever holds the resulting `exchangeToken` can exchange it.
+   To return somewhere other than `callbackUrl`, also append `redirect_uri` (one of `allowedCallbackUrls`; it requires `code_challenge`) and an optional `state`.
 2. Weegloo redirects the browser to the configured `callbackUrl` with `?exchangeToken=…` appended — or, when `redirect_uri` was sent, to that URL with `?exchangeToken=…&state=…` (on failure `?error=…&contact=…&state=…`).
 3. Exchange the `exchangeToken` for tokens:
    `POST https://auth.weegloo.com/v1/spaces/{spaceId}/oauth/token`
@@ -309,7 +333,7 @@ The SDK encapsulates all of this; read it only if you are debugging or porting t
    ```json
    { "exchangeToken": "abc" }
    ```
-   When the login sent a `code_challenge`, add `"codeVerifier": "<the code_verifier>"`.
+   When the login sent a `code_challenge`, add `"codeVerifier": "<the code_verifier>"` — and only then: a `codeVerifier` sent with an `exchangeToken` whose login carried no `code_challenge` is refused with `401`, so a client that uses PKCE cannot be handed a token from a sign-in it did not start.
    Response:
    ```json
    {

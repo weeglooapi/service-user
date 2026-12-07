@@ -44,7 +44,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "build": "npm run typecheck && node scripts/build.js",
-    "test": "npm run build && node test/api-surface.test.cjs",
+    "test": "npm run build && node test/api-surface.test.cjs && node test/callback.test.cjs",
     "prepublishOnly": "npm test && node -e \"const v=require('./package.json').version;const t=require('fs').readFileSync('src/service-login.js','utf8');if(t.indexOf(\\\"'\\\"+v+\\\"'\\\")<0&&t.indexOf('\\\"'+v+'\\\"')<0){throw new Error('VERSION mismatch in src/service-login.js: package.json='+v);}console.log('OK src/service-login.js (VERSION='+v+')');\""
   },
   "devDependencies": {
